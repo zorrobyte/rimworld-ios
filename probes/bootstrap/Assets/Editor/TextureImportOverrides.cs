@@ -1,28 +1,31 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
 using UnityEditor;
 using UnityEngine;
 
-// Per-folder iPhone TextureImporter overrides for the bootstrap probe's
-// Assets/Resources/Textures/ tree (ContentFinder paths, case preserved).
-// Policy (from reports/reimport-pipeline.md class split + menu-unblock §6):
-//   - UI/HeroArt (4K MenuBG_*/BGPlanet): ASTC 8x8, cap 2048 (jetsam guard;
-//     five 4K RGBA textures ~130MB VRAM uncompressed).
-//   - mid textures (Things/Terrain/World, default): ASTC 6x6.
-//   - small UI sprites (<=128px, UI/Widgets, UI/Buttons, UI/Icons,
-//     UI/Cursors, UI/Commands, UI/Abilities, UI/CodexEntries,
-//     UI/Overlays, UI/Misc, UI/Developer, Designations, Damage,
-//     Other, Things/Mote speech symbols): RGBA32 on iPhone too
-//     (pixel-art crispness; ~6650 tiny textures are mostly small).
-// Preserved from import_manifest.json per texture (manifest is the source
-// of truth; this file only sets platform format + size cap):
-//   - isReadable for the 7 readable_true entries (2 Placeholder*, CursorCustom,
-//     3 Anomaly command/overlay/weapon, LiberationSans fallback).
-//   - filterMode / wrapU/V / aniso / mipmaps / sRGB stay as Unity imported
-//     them (extracted from source headers at transcode time); this
-//     postprocessor does NOT touch them, only iPhone format + max size.
-// Runs on every reimport; idempotent (sets the same values each time).
+// Restore sampling, color space and mipmap settings from the owned game.
+// Keep source dimensions, use ASTC for mobile textures and uncompressed
+// pixels for small UI graphics. Generated TextureImportSpec.tsv stays local.
 
 public class TextureImportOverrides : AssetPostprocessor
 {
+    static Dictionary<string, string[]> sourceSettings;
+
+    public override uint GetVersion() { return 3; }
+
+    static void LoadSourceSettings()
+    {
+        sourceSettings = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        const string path = "Assets/Editor/TextureImportSpec.tsv";
+        if (!File.Exists(path)) return;
+        foreach (var line in File.ReadAllLines(path))
+        {
+            var columns = line.Split('\t');
+            if (columns.Length == 10) sourceSettings[columns[0]] = columns;
+        }
+    }
+
     static readonly string[] ReadableHints =
     {
         "PlaceholderImage_Gear", "PlaceholderImage",
@@ -33,13 +36,52 @@ public class TextureImportOverrides : AssetPostprocessor
 
     void OnPreprocessTexture()
     {
-        if (!assetPath.StartsWith("Assets/Resources/Textures/"))
+        if (!assetPath.StartsWith("Assets/Resources/Textures/", StringComparison.OrdinalIgnoreCase))
             return;
-        var importer = (TextureImporter)assetImporter;
+        Configure((TextureImporter)assetImporter, assetPath.Substring("Assets/Resources/Textures/".Length));
+    }
 
-        string rel = assetPath.Substring("Assets/Resources/Textures/".Length);
-        bool isHeroArt = rel.StartsWith("UI/HeroArt/");
-        bool isTinyUI = IsTinyUIPath(rel);
+    // A TSV update does not trigger OnPreprocessTexture for unchanged PNGs.
+    // Reconcile existing importers before exporting, including cached assets.
+    public static void ApplySourceSettings()
+    {
+        LoadSourceSettings();
+        int updated = 0;
+        foreach (var entry in sourceSettings)
+        {
+            string path = "Assets/Resources/Textures/" + entry.Key;
+            var importer = AssetImporter.GetAtPath(path) as TextureImporter;
+            if (importer == null) throw new Exception("Missing owned texture: " + path);
+            string before = EditorJsonUtility.ToJson(importer);
+            Configure(importer, entry.Key);
+            if (before == EditorJsonUtility.ToJson(importer)) continue;
+            importer.SaveAndReimport();
+            updated++;
+        }
+        Debug.Log("OWNED TEXTURE SETTINGS: checked=" + sourceSettings.Count + " updated=" + updated);
+    }
+
+    static void Configure(TextureImporter importer, string rel)
+    {
+        if (sourceSettings == null) LoadSourceSettings();
+        int width = 1024, height = 1024;
+        string[] original;
+        if (sourceSettings.TryGetValue(rel, out original))
+        {
+            importer.sRGBTexture = original[1] == "1";
+            importer.filterMode = (FilterMode)int.Parse(original[2]);
+            importer.wrapModeU = (TextureWrapMode)int.Parse(original[3]);
+            importer.wrapModeV = (TextureWrapMode)int.Parse(original[4]);
+            importer.anisoLevel = int.Parse(original[5]);
+            importer.mipmapEnabled = original[6] == "1";
+            importer.isReadable = original[7] == "1";
+            width = int.Parse(original[8]); height = int.Parse(original[9]);
+        }
+        importer.npotScale = TextureImporterNPOTScale.None;
+        bool isHeroArt = rel.StartsWith("UI/HeroArt/", StringComparison.OrdinalIgnoreCase);
+        bool exactPixels = (IsTinyUIPath(rel) && Mathf.Max(width, height) <= 128)
+            || rel.Equals("Things/Gas/GasCloudThickA.png", StringComparison.OrdinalIgnoreCase)
+            || rel.Equals("Other/FogOfWarDetail.png", StringComparison.OrdinalIgnoreCase);
 
         var settings = new TextureImporterPlatformSettings
         {
@@ -49,20 +91,18 @@ public class TextureImportOverrides : AssetPostprocessor
         };
         if (isHeroArt)
         {
-            settings.maxTextureSize = 2048;
-            settings.format = TextureImporterFormat.ASTC_8x8;
+            settings.format = TextureImporterFormat.ASTC_4x4;
         }
-        else if (isTinyUI)
+        else if (exactPixels)
         {
-            settings.maxTextureSize = 128;
             settings.format = TextureImporterFormat.RGBA32;
         }
         else
         {
-            settings.maxTextureSize = 1024;
             settings.format = TextureImporterFormat.ASTC_6x6;
         }
-        settings.textureCompression = TextureImporterCompression.Compressed;
+        settings.maxTextureSize = Mathf.Clamp(Mathf.NextPowerOfTwo(Mathf.Max(width, height)), 32, 8192);
+        settings.textureCompression = exactPixels ? TextureImporterCompression.Uncompressed : TextureImporterCompression.Compressed;
         settings.compressionQuality = 50;
         importer.SetPlatformTextureSettings(settings);
 
@@ -76,20 +116,21 @@ public class TextureImportOverrides : AssetPostprocessor
         }
     }
 
+    static readonly string[] TinyRoots =
+    {
+        "UI/Widgets/", "UI/Buttons/", "UI/Icons/", "UI/Cursors/",
+        "UI/Commands/", "UI/Abilities/", "UI/CodexEntries/",
+        "UI/Overlays/", "UI/Misc/", "UI/Developer/",
+        "UI/Paths/", "UI/Designators/",
+        "Designations/", "Damage/", "Other/",
+        "Things/Mote/SpeechSymbols/", "Things/Mote/",
+    };
+
     static bool IsTinyUIPath(string rel)
     {
-        string[] tinyRoots =
+        foreach (string root in TinyRoots)
         {
-            "UI/Widgets/", "UI/Buttons/", "UI/Icons/", "UI/Cursors/",
-            "UI/Commands/", "UI/Abilities/", "UI/CodexEntries/",
-            "UI/Overlays/", "UI/Misc/", "UI/Developer/",
-            "UI/Paths/", "UI/Designators/",
-            "Designations/", "Damage/", "Other/",
-            "Things/Mote/SpeechSymbols/", "Things/Mote/",
-        };
-        foreach (string root in tinyRoots)
-        {
-            if (rel.StartsWith(root))
+            if (rel.StartsWith(root, StringComparison.OrdinalIgnoreCase))
                 return true;
         }
         return false;

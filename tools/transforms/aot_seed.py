@@ -10,6 +10,7 @@ Writes to OUT dir (default: <rw-emit>/work/seed-out):
 
 Stdlib only.
 """
+from pathlib import Path
 import argparse, os, re, sys, collections
 
 ap = argparse.ArgumentParser(description="AOT-seed analysis for the legacy (non-Emit) deserializer path.")
@@ -18,7 +19,7 @@ ap.add_argument("--src", default=None,
 ap.add_argument("--out", default="seed-out", help="output dir for link.xml, AotSeeds.cs, seed-report.txt")
 a = ap.parse_args()
 SRC = a.src or os.environ.get("RW_MANAGED_SRC",
-    "$RW_WORK/rw-managed/src/acs")
+    str(Path(os.environ.get("RW_WORK", str(Path.home() / "work/scratch/rimworld-ios"))) / "rw-managed/src/acs"))
 OUT = a.out
 os.makedirs(OUT, exist_ok=True)
 

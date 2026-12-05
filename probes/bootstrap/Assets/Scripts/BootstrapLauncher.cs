@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Reflection;
 using UnityEngine;
 
@@ -9,15 +10,33 @@ namespace RWBootstrap
     // game-init progress by polling statics (log markers for the bootstrap ladder).
     public class BootstrapLauncher : MonoBehaviour
     {
+#if RW_AUTOTEST
         float nextPoll;
         string lastState = "";
         bool rootStartSeen, globalInitSeen, loadStartSeen, loadDoneSeen;
+#endif
         float t0;
+        string dataError;
 
-        void Awake()
+        IEnumerator Start()
         {
             t0 = Time.realtimeSinceStartup;
             BootLog.Write("[BOOT] (a0) Launcher.Awake scene=" + gameObject.scene.name + " unity=" + Application.unityVersion + " platform=" + Application.platform + " memMB=" + (GC.GetTotalMemory(false) >> 20));
+#if UNITY_IOS && !UNITY_EDITOR
+            yield return GameDataInstaller.Install();
+            if (!GameDataInstaller.IsReady)
+            {
+                dataError = "Game data could not be prepared: " + GameDataInstaller.Error;
+                yield break;
+            }
+            InitializeGame();
+#else
+            yield break;
+#endif
+        }
+
+        void InitializeGame()
+        {
 #if UNITY_IOS && !UNITY_EDITOR
 #if !RW_NO_SEEDS
             try
@@ -29,6 +48,7 @@ namespace RWBootstrap
 #else
             BootLog.Write("[BOOT] AotSeeds DISABLED (RW_NO_SEEDS A/B build)");
 #endif
+#if RW_AUTOTEST
             try
             {
                 var asm = typeof(Verse.Root_Entry).Assembly;
@@ -40,6 +60,7 @@ namespace RWBootstrap
                 for (int i = 0; i < Math.Min(rtle.LoaderExceptions.Length, 40); i++) BootLog.Write("   LE: " + rtle.LoaderExceptions[i]);
             }
             catch (Exception e) { BootLog.Write("[BOOT][EXC] (a) assembly probe: " + e); }
+#endif
             try
             {
                 gameObject.AddComponent<RimWorld.LatestVersionGetter>();
@@ -47,6 +68,7 @@ namespace RWBootstrap
                 BootLog.Write("[BOOT] Root_Entry + LatestVersionGetter attached (Start runs next frame)");
             }
             catch (Exception e) { BootLog.Write("[BOOT][EXC] AddComponent Root_Entry: " + e); }
+#if RW_AUTOTEST
             try
             {
                 gameObject.AddComponent<DiagMenu>();
@@ -59,10 +81,21 @@ namespace RWBootstrap
                 BootLog.Write("[BOOT] TapDriver attached");
             }
             catch (Exception e) { BootLog.Write("[BOOT][EXC] AddComponent TapDriver: " + e); }
+#endif
             BootLog.Write("[BOOT] launcher Awake done");
 #else
             gameObject.AddComponent<DiagMenu>();
             BootLog.Write("[BOOT] non-iOS player: game assembly not attached");
+#endif
+        }
+
+        void OnGUI()
+        {
+#if UNITY_IOS && !UNITY_EDITOR
+            if (dataError != null)
+                GUI.Label(new Rect(30, 30, Screen.width - 60, 120), dataError);
+            else if (!GameDataInstaller.IsReady)
+                GUI.Label(new Rect(30, 30, Screen.width - 60, 60), "Preparing game data…");
 #endif
         }
 
@@ -73,8 +106,10 @@ namespace RWBootstrap
             return f == null ? "<nofield " + field + ">" : f.GetValue(null);
         }
 
+#if RW_AUTOTEST
         void Update()
         {
+            if (!GameDataInstaller.IsReady || loadDoneSeen) return;
             if (Time.realtimeSinceStartup < nextPoll) return;
             nextPoll = Time.realtimeSinceStartup + 1f;
             try
@@ -129,6 +164,14 @@ namespace RWBootstrap
             try { return Verse.DefDatabase<RimWorld.StatDef>.DefCount + "/" + Verse.DefDatabase<Verse.TerrainDef>.DefCount; }
             catch (Exception e) { return "err:" + e.GetType().Name; }
         }
+#else
+        void Update()
+        {
+            if (!GameDataInstaller.IsReady || !Verse.PlayDataLoader.Loaded) return;
+            BootLog.Write($"[BOOT] Play data loaded in {Time.realtimeSinceStartup - t0:F1}s");
+            enabled = false;
+        }
+#endif
 #endif
     }
 }

@@ -36,7 +36,11 @@ Usage:
 """
 import argparse, json, os, shutil, sys, time
 
-PIPE = "$RW_WORK/rw-pipeline/full"
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from rw_paths import GAME_APP, WORK, PIPELINE, UNITY as UNITY_PATH, installed_dlcs, protect_source
+
+PIPE = str(PIPELINE / "full")
 FULL = f"{PIPE}"
 
 LOADTYPE_NAME = {0: "DecompressOnLoad", 1: "CompressedInMemory", 2: "Streaming"}

@@ -30,7 +30,11 @@ import json, os, sys, hashlib, re
 
 REPO = sys.argv[1] if len(sys.argv) > 1 else "."
 MATROOT = os.path.join(REPO, "probes/bootstrap/Assets/Resources/Materials")
-TMP = "$RW_WORK/rw-matpush"
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from rw_paths import GAME_APP, WORK, PIPELINE, UNITY as UNITY_PATH, installed_dlcs, protect_source
+
+TMP = str(WORK / "rw-matpush")
 
 mats = json.load(open(os.path.join(TMP, "materials.json")))
 allprops = json.load(open(os.path.join(TMP, "allprops.json")))

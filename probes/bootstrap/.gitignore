@@ -1,12 +1,12 @@
 # Owned game material: never commit
 Assets/Plugins/Game/
 Assets/Plugins/Game.meta
-# Resources holds extracted game sounds/textures/text (owned game material), EXCEPT
-# Materials/: our rewritten shaders (.shader/.cginc), generated .mat files and their .meta
-# GUIDs, which are source and can't be regenerated.
+# Resources holds extracted game sounds, textures, text, and derived materials.
 Assets/Resources/*
-!Assets/Resources/Materials/
+# Reconstructed shaders and materials are derived from the owned game, too.
 Assets/Resources.meta
+Assets/StreamingAssets/
+Assets/StreamingAssets.meta
 Library/
 Logs/
 Temp/

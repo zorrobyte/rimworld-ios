@@ -11,10 +11,14 @@ Exits nonzero if any failures.
 import UnityPy
 import argparse, json, os, sys, time
 
-APP = "<repo>/RimWorldMac-nosteam.app"
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from rw_paths import GAME_APP, WORK, PIPELINE, UNITY as UNITY_PATH, installed_dlcs, protect_source
+
+APP = str(GAME_APP)
 SRC = "Odyssey"
 BUNDLE = f"{APP}/Data/{SRC}/AssetBundles/resources_{SRC.lower()}"
-DEFAULT_OUT = "$RW_WORK/rw-pipeline/full"
+DEFAULT_OUT = str(PIPELINE / "full")
 
 
 def sanitize(rel):
@@ -51,7 +55,7 @@ def main():
     ap.add_argument("--skip-textures", action="store_true")
     ap.add_argument("--skip-audio", action="store_true")
     args = ap.parse_args()
-    P = args.out
+    P = str(protect_source(args.out))
 
     containers = sorted(read_dlc_container(BUNDLE))
     print(f"container entries: {len(containers)}", flush=True)

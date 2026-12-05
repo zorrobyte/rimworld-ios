@@ -1,6 +1,9 @@
-import UnityPy, os
-D="<repo>/RimWorldMac-nosteam.app/Contents/Resources/Data"
-R="<repo>/probes/bootstrap/Assets/Resources/"
+import UnityPy, os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools'))
+from rw_paths import GAME_APP, REPO, protect_source
+D=str(GAME_APP / 'Contents/Resources/Data')
+R=str(protect_source(REPO / 'probes/bootstrap/Assets/Resources')) + '/'
 M={3782:"Text/Names/First_Female",3773:"Text/Names/First_Male",3772:"Text/Names/Last",3774:"Text/Names/Nick_Female",3781:"Text/Names/Nick_Male",3779:"Text/Names/Nick_Unisex",
 3771:"Backstories/Solid/PlayerCreated/backstories",3780:"Backstories/Solid/PlayerCreated/names",3777:"Backstories/Solid/Rare",3784:"Backstories/Solid/Requested"}
 env=UnityPy.load(D+"/resources.assets")

@@ -84,7 +84,7 @@ static class Program
         if (args.Length < 2 || args.Contains("-h") || args.Contains("--help"))
         {
             Console.WriteLine("usage: patchtool <input.dll> <output.dll> [--only T1,T2,...] [--force] [--skip-hash]");
-            Console.WriteLine("  transforms: T1=legacy-xml T2=steam-stub T3=mmf-read T4=paths-ios T5=restart-stub T6=enum-convert T7=tile-factory T8=list-array T9=callall-open T10=steam-dialog");
+            Console.WriteLine("  transforms: T1=legacy-xml T2=steam-stub T3=mmf-read T4=paths-ios T5=restart-stub T6=enum-convert T7=tile-factory T8=list-array T9=callall-open T10=steam-dialog T11=mobile-ui T12=mobile-hud");
             return 1;
         }
         string input = args[0], output = args[1];
@@ -113,6 +113,8 @@ static class Program
         var resolver = new DefaultAssemblyResolver();
         resolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(input))!);
         resolver.AddSearchDirectory("<repo>/RimWorldMac-nosteam.app/Contents/Resources/Data/Managed");
+        var managedDir = Environment.GetEnvironmentVariable("RW_GAME_MANAGED");
+        if (!string.IsNullOrEmpty(managedDir)) resolver.AddSearchDirectory(managedDir);
         // UnityEngine + mscorlib stubs resolve from the Managed/ dir itself.
         var readParams = new ReaderParameters { AssemblyResolver = resolver, ReadWrite = false, InMemory = true };
         ModuleDefinition module;
@@ -133,10 +135,15 @@ static class Program
             ("T8", "list-array ToArray", T8_ListArray),
             ("T9", "callall-open skip generic defs", T9_CallAllOpenGeneric),
             ("T10", "steam-dialog skip in UIRoot_Entry.Init", T10_SteamDialogSkip),
+            ("T11", "mobile scroll views and order menu rows", T11_MobileUi),
+            ("T12", "safe mobile HUD anchors", T12_MobileHud),
+            ("T13", "typed mobile camera and selector access", T13_MobileInput),
         };
         bool dirty = false;
         foreach (var (id, desc, fn) in all)
         {
+            // Keep the established T1–T10 artifact byte-for-byte reproducible.
+            if ((id == "T11" || id == "T12" || id == "T13") && only.Count == 0) continue;
             if (only.Count > 0 && !only.Contains(id)) continue;
             if (applied.Contains(id) && !force) { Console.WriteLine($"[{id}] {desc}: already applied, skipping (use --force to re-apply)"); log.Add(Entry(id, desc, "skipped-already-applied")); continue; }
             PatchResult r;
@@ -1166,10 +1173,9 @@ static class Program
     // get_Current store and the RunClassConstructor call, i.e.:
     //   stloc.1 (type)
     //   ldloc.1; callvirt Type.get_IsGenericTypeDefinition; brfalse.s <orig-next>
-    //   br.s <loop-continue (MoveNext)>
-    // The second branch targets the MoveNext call instruction (0x5D), matching
-    // the existing loop-continue shape (br.s 0x5D from 0x15 fall-through and
-    // the leave.s targets of both handlers).
+    //   leave.s <loop-continue (ldloca enumerator; call MoveNext)>
+    // The guard is inside the inner try: continue must leave that region and
+    // load the enumerator address before calling MoveNext.
     static PatchResult T9_CallAllOpenGeneric(ModuleDefinition m)
     {
         var t = GetType(m, "Verse", "StaticConstructorOnStartupUtility");
@@ -1202,20 +1208,25 @@ static class Program
             { anchor = i; break; }
         }
         if (anchor < 0) throw new InvalidOperationException("identity check failed: stloc.1; ldloc.1; get_TypeHandle sequence not found in CallAll");
-        // Loop-continue target: the MoveNext call of the enumerator loop.
+        // Reuse the existing continue target, including its enumerator load.
         var moveNext = il.FirstOrDefault(x => x.Operand is MethodReference mr &&
             mr.Name == "MoveNext" && mr.DeclaringType != null &&
             mr.DeclaringType.FullName.Contains("Enumerator<System.Type>"))
             ?? throw new InvalidOperationException("identity check failed: enumerator MoveNext call not found in CallAll");
+        var loopContinue = moveNext.Previous;
+        if (loopContinue == null ||
+            (loopContinue.OpCode != OpCodes.Ldloca && loopContinue.OpCode != OpCodes.Ldloca_S) ||
+            !il.Any(x => (x.OpCode == OpCodes.Leave || x.OpCode == OpCodes.Leave_S) && x.Operand == loopContinue))
+            throw new InvalidOperationException("identity check failed: loop continuation lacks its enumerator load or existing leave target");
         var isGenericDef = m.ImportReference(PropGet(
             (FindFrameworkType(m, "System.Type") ?? throw new InvalidOperationException("System.Type missing")).Resolve(),
             "IsGenericTypeDefinition"));
         var ilp = meth.Body.GetILProcessor();
         var origNext = il[anchor + 1]; // ldloc.1 feeding get_TypeHandle
-        var skipToNext = ilp.Create(OpCodes.Br, moveNext);
+        var skipToNext = ilp.Create(OpCodes.Leave, loopContinue);
         var guardFalse = ilp.Create(OpCodes.Ldloc_1);
         // Insert before origNext: ldloc.1; callvirt get_IsGenericTypeDefinition;
-        // brfalse.s origNext; br moveNext.
+        // brfalse.s origNext; leave loopContinue.
         ilp.InsertBefore(origNext, guardFalse);
         ilp.InsertBefore(origNext, ilp.Create(OpCodes.Callvirt, isGenericDef));
         ilp.InsertBefore(origNext, ilp.Create(OpCodes.Brfalse_S, origNext));
@@ -1261,6 +1272,268 @@ static class Program
     // same epilogue (unconditional skip). Two instructions touched; the dialog
     // construction IL stays in place but is unreachable (same as the game
     // takes when Steam IS present).
+    static PatchResult T11_MobileUi(ModuleDefinition m)
+    {
+        var widgets = GetType(m, "Verse", "Widgets");
+        var begin = GetMethod(widgets, "BeginScrollView", 4);
+        var rect = begin.Parameters[0].ParameterType;
+        var vector = ((ByReferenceType)begin.Parameters[1].ParameterType).ElementType;
+        var open = FwType(m, "System.Func`5");
+        var callbackType = new GenericInstanceType(m.ImportReference(open));
+        foreach (var arg in new[] { rect, vector, rect, m.TypeSystem.Boolean, vector })
+            callbackType.GenericArguments.Add(arg);
+        var invokeDef = open.Methods.Single(method => method.Name == "Invoke");
+        var invoke = new MethodReference("Invoke", invokeDef.ReturnType, callbackType) { HasThis = true };
+        foreach (var param in invokeDef.Parameters)
+            invoke.Parameters.Add(new ParameterDefinition(param.ParameterType));
+        // The iOS input registers before TexUI can load. Keep the callback off Widgets
+        // so registration does not run the game's texture initializers.
+        var bridge = new TypeDefinition(MarkerNs, "MobileScrollBridge",
+            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit,
+            m.TypeSystem.Object);
+        var callback = new FieldDefinition("Scroll", FieldAttributes.Public | FieldAttributes.Static, callbackType);
+        bridge.Fields.Add(callback);
+        m.Types.Add(bridge);
+        var il = begin.Body.GetILProcessor();
+        var first = begin.Body.Instructions[0];
+        foreach (var instruction in new[]
+        {
+            il.Create(OpCodes.Ldsfld, callback),
+            il.Create(OpCodes.Brfalse, first),
+            il.Create(OpCodes.Ldarg_1),
+            il.Create(OpCodes.Ldsfld, callback),
+            il.Create(OpCodes.Ldarg_0),
+            il.Create(OpCodes.Ldarg_1),
+            il.Create(OpCodes.Ldobj, vector),
+            il.Create(OpCodes.Ldarg_2),
+            il.Create(OpCodes.Ldarg_3),
+            il.Create(OpCodes.Callvirt, invoke),
+            il.Create(OpCodes.Stobj, vector)
+        })
+            il.InsertBefore(first, instruction);
+
+        var option = GetType(m, "Verse", "FloatMenuOption");
+        var height = option.Fields.Single(f => f.Name == "cachedRequiredHeight");
+        var minimum = new FieldDefinition("RWMinimumHeight", FieldAttributes.Public, m.TypeSystem.Single);
+        option.Fields.Add(minimum);
+        var getter = GetMethod(option, "get_RequiredHeight", 0);
+        getter.Body.Instructions.Clear();
+        var getHeight = getter.Body.GetILProcessor();
+        var readCached = getHeight.Create(OpCodes.Ldarg_0);
+        getHeight.Emit(OpCodes.Ldarg_0);
+        getHeight.Emit(OpCodes.Ldfld, minimum);
+        getHeight.Emit(OpCodes.Ldarg_0);
+        getHeight.Emit(OpCodes.Ldfld, height);
+        getHeight.Emit(OpCodes.Ble, readCached);
+        getHeight.Emit(OpCodes.Ldarg_0);
+        getHeight.Emit(OpCodes.Ldfld, minimum);
+        getHeight.Emit(OpCodes.Ret);
+        getHeight.Append(readCached);
+        getHeight.Emit(OpCodes.Ldfld, height);
+        getHeight.Emit(OpCodes.Ret);
+        return PatchResult.Ok("Widgets.BeginScrollView uses an independent mobile callback; FloatMenuOption per-option minimum height");
+    }
+
+    static PatchResult T12_MobileHud(ModuleDefinition m)
+    {
+        var hud = new TypeDefinition(MarkerNs, "MobileHudBridge",
+            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit,
+            m.TypeSystem.Object);
+        m.Types.Add(hud);
+        FieldDefinition Inset(string name)
+        {
+            var field = new FieldDefinition(name, FieldAttributes.Public | FieldAttributes.Static, m.TypeSystem.Int32);
+            hud.Fields.Add(field);
+            return field;
+        }
+
+        var left = Inset("Left");
+        var right = Inset("Right");
+        var bottom = Inset("Bottom");
+        var ui = GetType(m, "Verse", "UI");
+        var screenWidth = ui.Fields.Single(f => f.Name == "screenWidth");
+        var screenHeight = ui.Fields.Single(f => f.Name == "screenHeight");
+        MethodDefinition Edge(string name, FieldDefinition size, params FieldDefinition[] insets)
+        {
+            var method = new MethodDefinition(name, MethodAttributes.Public | MethodAttributes.Static, m.TypeSystem.Int32);
+            hud.Methods.Add(method);
+            var il = method.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldsfld, size);
+            foreach (var inset in insets)
+            {
+                il.Emit(OpCodes.Ldsfld, inset);
+                il.Emit(OpCodes.Sub);
+            }
+            il.Emit(OpCodes.Ret);
+            return method;
+        }
+
+        var rightEdge = Edge("RightEdge", screenWidth, right);
+        var span = Edge("Width", screenWidth, left, right);
+        var bottomEdge = Edge("BottomEdge", screenHeight, bottom);
+        bool Reads(Instruction instruction, FieldDefinition field) =>
+            instruction.OpCode == OpCodes.Ldsfld && instruction.Operand is FieldReference value
+            && value.FullName == field.FullName;
+
+        var modified = new HashSet<MethodDefinition>();
+        ILProcessor Edit(MethodDefinition method)
+        {
+            if (modified.Add(method)) method.Body.SimplifyMacros();
+            return method.Body.GetILProcessor();
+        }
+
+        void ReadEdge(MethodDefinition method, FieldDefinition size, MethodDefinition edge)
+        {
+            Edit(method);
+            var reads = method.Body.Instructions.Where(i => Reads(i, size)).ToArray();
+            if (reads.Length == 0)
+                throw new InvalidOperationException($"Expected {size.Name} in {method.FullName}");
+            foreach (var instruction in reads)
+            {
+                instruction.OpCode = OpCodes.Call;
+                instruction.Operand = edge;
+            }
+        }
+
+        void LeftInsteadOfZero(MethodDefinition method, Instruction zero)
+        {
+            if (zero.OpCode != OpCodes.Ldc_R4 || (float)zero.Operand != 0f)
+                throw new InvalidOperationException($"Expected a zero left anchor in {method.FullName}");
+            var il = Edit(method);
+            zero.OpCode = OpCodes.Ldsfld;
+            zero.Operand = left;
+            il.InsertAfter(zero, il.Create(OpCodes.Conv_R4));
+        }
+
+        var footer = GetMethod(GetType(m, "RimWorld", "MainButtonsRoot"), "DoButtons", 0);
+        var footerIl = Edit(footer);
+        var footerY = footer.Body.Instructions.Single(i => Reads(i, screenHeight));
+        if (footerY.Previous.OpCode != OpCodes.Conv_R4)
+            throw new InvalidOperationException("Unexpected footer rectangle layout");
+        footerIl.InsertBefore(footerY.Previous, footerIl.Create(OpCodes.Ldsfld, left));
+        footerIl.InsertBefore(footerY.Previous, footerIl.Create(OpCodes.Add));
+        ReadEdge(footer, screenWidth, span);
+        ReadEdge(footer, screenHeight, bottomEdge);
+
+        var tab = GetType(m, "RimWorld", "MainTabWindow");
+        var tabSize = GetMethod(tab, "get_InitialSize", 0);
+        ReadEdge(tabSize, screenWidth, span);
+        ReadEdge(tabSize, screenHeight, bottomEdge);
+        var tabPosition = GetMethod(tab, "SetInitialSizeAndPosition", 0);
+        LeftInsteadOfZero(tabPosition, tabPosition.Body.Instructions.First(i =>
+            i.Operand is MethodReference call && call.DeclaringType.FullName == "UnityEngine.Rect"
+            && call.Name == "set_x").Previous);
+        ReadEdge(tabPosition, screenWidth, rightEdge);
+        ReadEdge(tabPosition, screenHeight, bottomEdge);
+
+        var inspect = GetType(m, "RimWorld", "MainTabWindow_Inspect");
+        ReadEdge(GetMethod(inspect, "get_PaneTopY", 0), screenHeight, bottomEdge);
+        var inspectUtility = GetType(m, "RimWorld", "InspectPaneUtility");
+        var inspectTabs = GetMethod(inspectUtility, "DoTabs", 1);
+        LeftInsteadOfZero(inspectTabs, inspectTabs.Body.Instructions.Single(i =>
+            i.OpCode == OpCodes.Ldc_R4 && (float)i.Operand == 0f
+            && i.Next?.Next?.Operand is FieldReference field && field.Name == "tabsTopY"));
+        var inspectButton = inspectUtility.Methods.Single(method => method.Name.StartsWith("<DoTabs>g__Do|", StringComparison.Ordinal));
+        var inspectIl = Edit(inspectButton);
+        var buttonX = inspectButton.Body.Instructions.First(i =>
+            i.OpCode == OpCodes.Ldfld && i.Operand is FieldReference field && field.Name == "curTabX");
+        var xInset = inspectIl.Create(OpCodes.Ldsfld, left);
+        var xFloat = inspectIl.Create(OpCodes.Conv_R4);
+        inspectIl.InsertAfter(buttonX, xInset);
+        inspectIl.InsertAfter(xInset, xFloat);
+        inspectIl.InsertAfter(xFloat, inspectIl.Create(OpCodes.Add));
+        var inspectContents = GetMethod(GetType(m, "Verse", "InspectTabBase"), "get_TabRect", 0);
+        LeftInsteadOfZero(inspectContents, inspectContents.Body.Instructions.Single(i =>
+            i.OpCode == OpCodes.Ldc_R4 && (float)i.Operand == 0f));
+
+        var architect = GetType(m, "RimWorld", "ArchitectCategoryTab");
+        var architectInfo = GetMethod(architect, "get_InfoRect", 0);
+        LeftInsteadOfZero(architectInfo, architectInfo.Body.Instructions.Single(i =>
+            i.OpCode == OpCodes.Ldc_R4 && (float)i.Operand == 0f));
+        ReadEdge(architectInfo, screenHeight, bottomEdge);
+        var architectTools = GetMethod(architect, "DesignationTabOnGUI", 1);
+        ReadEdge(architectTools, screenHeight, bottomEdge);
+        LeftInsteadOfZero(architectTools, architectTools.Body.Instructions.Single(i =>
+            i.OpCode == OpCodes.Ldc_R4 && (float)i.Operand == 0f));
+
+        var gizmos = GetMethod(GetType(m, "Verse", "GizmoGridDrawer"), "DrawGizmoGrid", 7);
+        var gizmoIl = Edit(gizmos);
+        var start = gizmos.Body.Instructions[0];
+        var startX = gizmos.Parameters[1];
+        foreach (var instruction in new[] {
+            gizmoIl.Create(OpCodes.Ldarg, startX), gizmoIl.Create(OpCodes.Ldsfld, left),
+            gizmoIl.Create(OpCodes.Conv_R4), gizmoIl.Create(OpCodes.Add), gizmoIl.Create(OpCodes.Starg, startX)
+        })
+            gizmoIl.InsertBefore(start, instruction);
+        ReadEdge(gizmos, screenWidth, rightEdge);
+        ReadEdge(gizmos, screenHeight, bottomEdge);
+
+        var controls = GetMethod(GetType(m, "RimWorld", "GlobalControls"), "GlobalControlsOnGUI", 0);
+        ReadEdge(controls, screenWidth, rightEdge);
+        ReadEdge(controls, screenHeight, bottomEdge);
+        ReadEdge(GetMethod(GetType(m, "RimWorld", "GlobalControlsUtility"), "DoPlaySettings", 3), screenWidth, rightEdge);
+        foreach (var method in modified) method.Body.OptimizeMacros();
+
+        return PatchResult.Ok("Existing footer, panels, inspector tabs and commands share configurable edge insets");
+    }
+
+    static PatchResult T13_MobileInput(ModuleDefinition m)
+    {
+        void CameraField(TypeDefinition camera, string name, bool canRead, bool canWrite)
+        {
+            var field = camera.Fields.Single(f => f.Name == name && !f.IsStatic);
+            string propertyName = "RW" + char.ToUpperInvariant(name[0]) + name.Substring(1);
+            var property = new PropertyDefinition(propertyName, PropertyAttributes.None, field.FieldType);
+            const MethodAttributes access = MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName;
+            if (canRead)
+            {
+                var getter = new MethodDefinition("get_" + propertyName, access, field.FieldType);
+                camera.Methods.Add(getter);
+                property.GetMethod = getter;
+                var il = getter.Body.GetILProcessor();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, field);
+                il.Emit(OpCodes.Ret);
+            }
+            if (canWrite)
+            {
+                var setter = new MethodDefinition("set_" + propertyName, access, m.TypeSystem.Void);
+                setter.Parameters.Add(new ParameterDefinition("value", ParameterAttributes.None, field.FieldType));
+                camera.Methods.Add(setter);
+                property.SetMethod = setter;
+                var il = setter.Body.GetILProcessor();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Stfld, field);
+                il.Emit(OpCodes.Ret);
+            }
+            camera.Properties.Add(property);
+        }
+
+        // Keep the original field visibility and serialization. AOT compiles
+        // these accessors as ordinary typed calls from the iOS input component.
+        var map = GetType(m, "Verse", "CameraDriver");
+        CameraField(map, "desiredDollyRaw", true, true);
+        CameraField(map, "desiredSize", true, true);
+        CameraField(map, "rootPos", true, false);
+        CameraField(map, "desiredDolly", false, true);
+        CameraField(map, "velocity", false, true);
+        var world = GetType(m, "RimWorld.Planet", "WorldCameraDriver");
+        CameraField(world, "desiredRotationRaw", true, true);
+        CameraField(world, "desiredAltitude", true, true);
+
+        var selector = GetType(m, "RimWorld", "Selector");
+        var select = GetMethod(selector, "SelectAllMatchingObjectUnderMouseOnScreen", 0);
+        var tap = new MethodDefinition("RWSelectMatchingUnderPointer",
+            MethodAttributes.Public | MethodAttributes.HideBySig, m.TypeSystem.Void);
+        selector.Methods.Add(tap);
+        var tapIl = tap.Body.GetILProcessor();
+        tapIl.Emit(OpCodes.Ldarg_0);
+        tapIl.Emit(OpCodes.Call, select);
+        tapIl.Emit(OpCodes.Ret);
+        return PatchResult.Ok("Typed camera accessors and stock on-screen matching selection");
+    }
+
     static PatchResult T10_SteamDialogSkip(ModuleDefinition m)
     {
         var t = GetType(m, "Verse", "UIRoot_Entry");

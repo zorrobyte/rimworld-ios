@@ -12,10 +12,14 @@ sanitize()/stem logic as extract.py, joins against files on disk, and writes:
 import UnityPy
 import json, os, sys, time
 
-P = "$RW_WORK/rw-pipeline/full"
-APP = "<repo>/RimWorldMac-nosteam.app"
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from rw_paths import GAME_APP, WORK, PIPELINE, UNITY as UNITY_PATH, installed_dlcs, protect_source
+
+P = str(PIPELINE / "full")
+APP = str(GAME_APP)
 DATA = APP + "/Contents/Resources/Data/"
-DLCS = ["Royalty", "Ideology", "Biotech", "Anomaly", "Odyssey"]
+DLCS = installed_dlcs()
 
 
 def sanitize(rel):

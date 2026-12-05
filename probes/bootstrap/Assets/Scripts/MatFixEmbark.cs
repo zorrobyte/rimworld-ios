@@ -1,9 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using UnityEngine;
 
-#if UNITY_EDITOR
+#if UNITY_EDITOR || !RW_AUTOTEST
 namespace RWBootstrap
 {
     public class MatFixEmbark : MonoBehaviour { }
@@ -46,8 +47,10 @@ namespace RWBootstrap
         void Awake()
         {
             t0 = Time.realtimeSinceStartup;
-            // Save/load gate runs once per install; afterwards the colony is left alone to play.
-            gateDoneBefore = System.IO.File.Exists(System.IO.Path.Combine(Application.persistentDataPath, "Saves/matfix-boot.rws"));
+            saveName = "rw-qa-" + Application.buildGUID;
+            markerPath = System.IO.Path.Combine(Application.persistentDataPath, "rw-qa-roundtrip.ok");
+            // An existing save is not proof that loading it succeeded. Retest each build.
+            gateDoneBefore = System.IO.File.Exists(markerPath) && System.IO.File.ReadAllText(markerPath) == Application.buildGUID;
             Log("MatFixEmbark.Awake gateDoneBefore=" + gateDoneBefore);
         }
 
@@ -147,10 +150,12 @@ namespace RWBootstrap
             if (pawns != null) Drive(pawns, "pawns");
 
             Heartbeat();
+            SampleAudio();
 
             Verse.Map map = null;
             try { map = Verse.Find.AnyPlayerHomeMap; } catch { }
             if (map == null) return;
+            if (Verse.LongEventHandler.AnyEventNowOrWaiting || Verse.Current.ProgramState != Verse.ProgramState.Playing) return;
             float now = Time.realtimeSinceStartup;
             if (mapSeenAt < 0) { mapSeenAt = now; Log("HOME MAP EXISTS at +" + (now - t0).ToString("F1") + "s"); }
             PerfReport(now);
@@ -173,14 +178,17 @@ namespace RWBootstrap
                 }
                 catch (Exception e) { Log("UNPAUSE EXC " + e.GetType().Name + " " + e.Message + "\n" + e.StackTrace); }
             }
-            if (!gateDoneBefore && !saved && now - mapSeenAt > 25f)
+            if (!gateDoneBefore && !saved && now - mapSeenAt > 25f
+                && map.mapPawns.FreeColonistsSpawnedCount > 0 && !Verse.Find.TickManager.Paused)
             {
                 saved = true;
                 try
                 {
                     savedTick = Verse.Find.TickManager.TicksGame;
-                    Verse.GameDataSaveLoader.SaveGame("matfix-boot");
-                    var fi = new System.IO.FileInfo(Verse.GenFilePaths.FilePathForSavedGame("matfix-boot"));
+                    savedMap = map;
+                    savedIdentity = MapIdentity(map);
+                    Verse.GameDataSaveLoader.SaveGame(saveName);
+                    var fi = new System.IO.FileInfo(Verse.GenFilePaths.FilePathForSavedGame(saveName));
                     Log("SAVE returned tick=" + savedTick + " path=" + fi.FullName + " exists=" + fi.Exists + " bytes=" + (fi.Exists ? fi.Length : 0));
                 }
                 catch (Exception e) { Log("SAVE EXC " + e.GetType().Name + " " + e.Message + "\n" + e.StackTrace); }
@@ -191,24 +199,39 @@ namespace RWBootstrap
                 loadAt = now;
                 try
                 {
-                    Log("LOAD queued: GameDataSaveLoader.LoadGame(matfix-boot)");
-                    Verse.GameDataSaveLoader.LoadGame("matfix-boot");
+                    Log("LOAD queued: GameDataSaveLoader.LoadGame(" + saveName + ")");
+                    Verse.GameDataSaveLoader.LoadGame(saveName);
                 }
                 catch (Exception e) { Log("LOAD EXC " + e.GetType().Name + " " + e.Message + "\n" + e.StackTrace); }
             }
             // After the reload the Play scene is rebuilt and a new Map object exists.
-            if (loadQueued && !roundTrip && now - loadAt > 5f && Verse.Current.ProgramState == Verse.ProgramState.Playing)
+            if (loadQueued && !roundTrip && now - loadAt > 5f && Verse.Current.ProgramState == Verse.ProgramState.Playing
+                && !Verse.LongEventHandler.AnyEventNowOrWaiting && !ReferenceEquals(map, savedMap))
             {
                 int t = Verse.Find.TickManager.TicksGame;
                 int cols = map.mapPawns.FreeColonistsSpawnedCount;
                 Log("LOADED map tick=" + t + " savedTick=" + savedTick + " spawnedColonists=" + cols);
-                if (t >= savedTick && cols > 0) { roundTrip = true; Log("BOOT GATE: SAVE/LOAD ROUND TRIP OK"); ReportMap(map); }
+                if (t >= savedTick && cols > 0 && MapIdentity(map) == savedIdentity)
+                {
+                    roundTrip = true;
+                    System.IO.File.WriteAllText(markerPath, Application.buildGUID);
+                    Log("BOOT GATE: SAVE/LOAD ROUND TRIP OK (new Map instance; world, map and colonist identities preserved)");
+                    ReportMap(map);
+                }
             }
         }
 
         bool unpaused, loadQueued, roundTrip;
         int savedTick = -1;
         float loadAt;
+        Verse.Map savedMap;
+        string savedIdentity, saveName, markerPath;
+
+        static string MapIdentity(Verse.Map map)
+        {
+            return Verse.Find.World.info.seedString + ":" + map.uniqueID + ":"
+                + string.Join(",", map.mapPawns.FreeColonistsSpawned.Select(pawn => pawn.GetUniqueLoadID()).OrderBy(id => id));
+        }
 
         float perfAt = -1f;
         int perfFrame, perfTick;
@@ -225,6 +248,31 @@ namespace RWBootstrap
                 + " tps=" + ((tick - perfTick) / dt).ToString("F0") + " speed=" + Verse.Find.TickManager.CurTimeSpeed
                 + " mem=" + (GC.GetTotalMemory(false) >> 20) + "MB");
             perfAt = now; perfFrame = frame; perfTick = tick;
+        }
+
+        readonly float[] audioSamples = new float[1024];
+        float nextAudio;
+        bool audioDetected;
+
+        // QA only: inspect the listener mix, without recording a microphone.
+        void SampleAudio()
+        {
+            float now = Time.realtimeSinceStartup;
+            if (audioDetected || now < nextAudio) return;
+            nextAudio = now + 1f;
+            AudioListener.GetOutputData(audioSamples, 0);
+            float peak = 0f;
+            double squares = 0;
+            foreach (float sample in audioSamples)
+            {
+                peak = Mathf.Max(peak, Mathf.Abs(sample));
+                squares += sample * sample;
+            }
+            if (peak <= 0.0001f) return;
+            audioDetected = true;
+            Log("AUDIO MIX NONZERO peak=" + peak.ToString("F5")
+                + " rms=" + Math.Sqrt(squares / audioSamples.Length).ToString("F5")
+                + " sampleRate=" + AudioSettings.outputSampleRate);
         }
 
         float nextBeat;

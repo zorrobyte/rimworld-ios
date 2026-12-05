@@ -20,11 +20,15 @@ Idempotent: a second --apply plans nothing.
 """
 import argparse, collections, json, os, re, sys
 
-APP = "<repo>/RimWorldMac-nosteam.app"
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from rw_paths import GAME_APP, WORK, PIPELINE, UNITY as UNITY_PATH, installed_dlcs, protect_source
+
+APP = str(GAME_APP)
 DATA = APP + "/Contents/Resources/Data/"
-DLCS = ["Royalty", "Ideology", "Biotech", "Anomaly", "Odyssey"]
-SRC_DIR = "$RW_WORK/rw-managed/src"
-DEFAULT_CACHE = "/tmp/casefix_names_cache.json"
+DLCS = installed_dlcs()
+SRC_DIR = str(WORK / "rw-managed/src")
+DEFAULT_CACHE = str(WORK / "casefix_names_cache.json")
 
 PATH_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_ .\-]*(/[A-Za-z0-9_][A-Za-z0-9_ .\-]*)+/?$')
 

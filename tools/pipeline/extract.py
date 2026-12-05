@@ -21,9 +21,13 @@ Layout under <out>/:
 import UnityPy
 import argparse, collections, hashlib, io, json, os, sys, time, wave
 
-APP = "<repo>/RimWorldMac-nosteam.app"
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from rw_paths import GAME_APP, WORK, PIPELINE, UNITY as UNITY_PATH, installed_dlcs, protect_source
+
+APP = str(GAME_APP)
 DATA = APP + "/Contents/Resources/Data/"
-DLCS = ["Royalty", "Ideology", "Biotech", "Anomaly", "Odyssey"]
+DLCS = installed_dlcs()
 
 EXPECTED_TEX = 8795
 EXPECTED_AUD = 6170
@@ -102,7 +106,7 @@ def main():
     ap.add_argument("--skip-textures", action="store_true")
     ap.add_argument("--limit", type=int, default=0, help="debug: max assets per class per file (0=all)")
     args = ap.parse_args()
-    out = args.out
+    out = str(protect_source(args.out))
     os.makedirs(out, exist_ok=True)
     t0 = time.time()
     log = {"failures": [], "files": {}, "started": time.strftime("%Y-%m-%dT%H:%M:%S")}

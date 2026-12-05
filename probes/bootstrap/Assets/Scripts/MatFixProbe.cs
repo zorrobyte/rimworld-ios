@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using UnityEngine;
 
+#if RW_AUTOTEST
 namespace RWBootstrap
 {
     // Probe-side diagnostics for the materials gap. Self-attaching (no launcher edit):
@@ -78,3 +79,4 @@ namespace RWBootstrap
         }
     }
 }
+#endif

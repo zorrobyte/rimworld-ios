@@ -113,7 +113,8 @@ namespace RWBootstrap
                     diagStarted = true;
                     BootLog.Write("[DIAG] diag started at +" + (Time.realtimeSinceStartup - t0).ToString("F1") + "s (after Loaded==true)");
                 }
-                // F2 (per-poll): dismiss blocking Dialog_MessageBox (=Ignore), log text once.
+                // Record dialogs without dismissing them. T10 handles the
+                // unavailable desktop Steam integration at its source.
                 try
                 {
                     var __ws = Verse.Find.WindowStack;
@@ -136,8 +137,7 @@ namespace RWBootstrap
                             }
                         }
                         catch { }
-                        BootLog.Write("[DIAG] F2 dismissing Dialog_MessageBox text='" + __txt + "'");
-                        __ws.TryRemove(typeof(Verse.Dialog_MessageBox));
+                        BootLog.Write("[DIAG] Dialog_MessageBox text='" + __txt + "'");
                     }
                 }
                 catch (Exception __e) { BootLog.Write("[DIAG][EXC] F2 poll: " + __e.GetType().Name); }

@@ -12,6 +12,7 @@ public static class AudioResourcesVerify
 {
     public static void Run()
     {
+        VerifyIOSSettings();
         var lines = File.ReadAllLines("Assets/Editor/AudioVerifyPaths.tsv");
         int fh = 0, fm = 0, dh = 0, dm = 0; var miss = new System.Collections.Generic.List<string>();
         string[] must = { "Interact/Work/Construct/Stone/StoneBlock_Drop/StoneBlock_Drop_1a", "Songs/Relax/Block_Universe", "Songs/Entry/Entry_Ambience_Full" };
@@ -38,10 +39,42 @@ public static class AudioResourcesVerify
         }
         Debug.Log($"AUDIOVERIFY files hit={fh} miss={fm} folders hit={dh} miss={dm}");
         foreach (var m in miss) Debug.Log("AUDIOVERIFY MISS " + m);
-        long bytes = 0; int clips = 0;
+        int clips = 0;
         foreach (var p in Directory.GetFiles("Assets/Resources/Sounds", "*.wav", SearchOption.AllDirectories)) clips++;
         Debug.Log("AUDIOVERIFY wav files=" + clips);
         EditorApplication.Exit(fm + dm == 0 ? 0 : 2);
+    }
+
+    static void VerifyIOSSettings()
+    {
+        const string root = "Assets/Resources/Sounds/";
+        int count = 0, deferred = 0, compressed = 0;
+        long sourceBytes = 0;
+        foreach (var line in File.ReadLines("Assets/Editor/AudioImportSpec.tsv"))
+        {
+            var fields = line.Split('\t');
+            string path = root + fields[0] + ".wav";
+            if (!(AssetImporter.GetAtPath(path) is AudioImporter importer)
+                || !importer.ContainsSampleSettingsOverride("iOS"))
+                throw new Exception("Missing iOS audio importer override: " + path);
+            var baseline = importer.defaultSampleSettings;
+            long bytes = new FileInfo(path).Length;
+            var expected = AudioImportOverrides.MobileSettings(fields[0], bytes, baseline);
+            var actual = importer.GetOverrideSampleSettings("iOS");
+            if (actual.preloadAudioData != expected.preloadAudioData || actual.loadType != expected.loadType
+                || actual.compressionFormat != baseline.compressionFormat || actual.sampleRateSetting != baseline.sampleRateSetting)
+                throw new Exception("Unexpected iOS audio importer settings: " + path);
+            count++;
+            if (baseline.preloadAudioData && !actual.preloadAudioData) deferred++;
+            if (baseline.loadType != actual.loadType)
+            {
+                compressed++;
+                sourceBytes += bytes;
+            }
+        }
+        if (count == 0 || deferred == 0 || compressed == 0)
+            throw new Exception("The staged clips did not exercise the iOS audio policy");
+        Debug.Log($"AUDIOVERIFY iOS settings={count} deferred={deferred} large_decoded_to_compressed={compressed} source_bytes={sourceBytes}");
     }
 
     // -executeMethod AudioResourcesVerify.MeasureSize : builds all Resources/Sounds clips into

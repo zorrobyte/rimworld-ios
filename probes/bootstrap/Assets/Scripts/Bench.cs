@@ -2,7 +2,7 @@ using System;
 using System.Reflection;
 using UnityEngine;
 
-#if UNITY_EDITOR
+#if UNITY_EDITOR || !RW_AUTOTEST
 namespace RWBootstrap
 {
     public class Bench : MonoBehaviour { }

@@ -3,7 +3,7 @@
 # Unity REGENERATES build/ios on every BuildIOS run, wiping:
 #   1. Classes/UnityAppController.mm: UnitySceneDelegate + diagnostic
 #   2. Info.plist UIApplicationSceneManifest -> UnitySceneDelegate
-#   3. pbxproj team/bundle-id (only needed if IOSBuilder.cs values are stale)
+#   3. Edge gesture deferral in Classes/UI/UnityViewControllerBase.mm
 # Usage: ./repatch_ios.sh  (run from probes/ios-control/)
 # Build + install (see reports/ios-control.md section 6):
 #   xcodebuild -project build/ios/Unity-iPhone.xcodeproj -scheme Unity-iPhone \
@@ -14,11 +14,32 @@
 #    fails install with 0xe8008012.)
 set -e
 cd "$(dirname "$0")"
+export RW_BUILD_PATH="${RW_BUILD_PATH:-build/ios}"
 
 python3 - <<'PYEOF'
-p = "build/ios/Classes/UnityAppController.mm"
+import os
+controller = os.path.join(os.environ['RW_BUILD_PATH'], "Classes/UI/UnityViewControllerBase.mm")
+with open(controller) as f:
+    view = f.read()
+if "preferredScreenEdgesDeferringSystemGestures" not in view:
+    implementation = "@implementation UnityViewControllerBase"
+    assert view.count(implementation) == 1, "UnityViewControllerBase implementation not found"
+    view = view.replace(implementation, implementation + '''
+
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures
+{
+    return UIRectEdgeBottom;
+}
+''', 1)
+    with open(controller, "w") as f:
+        f.write(view)
+    print("Bottom screen edge gesture deferral applied")
+
+p = os.path.join(os.environ['RW_BUILD_PATH'], "Classes/UnityAppController.mm")
 s = open(p).read()
-assert "UnitySceneDelegate" not in s, "shim already present?"
+if "@interface UnitySceneDelegate" in s:
+    print("UnitySceneDelegate already installed")
+    raise SystemExit(0)
 
 # (a) Diagnostic after showGameUI: logs window + scene attachment state.
 old = """    [self showGameUI];
@@ -93,8 +114,8 @@ print("UnityAppController.mm shim applied")
 PYEOF
 
 python3 - <<'PYEOF'
-import plistlib
-p = "build/ios/Info.plist"
+import plistlib, os
+p = os.path.join(os.environ['RW_BUILD_PATH'], "Info.plist")
 d = plistlib.load(open(p, "rb"))
 d["UIApplicationSceneManifest"] = {
     "UIApplicationSupportsMultipleScenes": False,
@@ -110,13 +131,11 @@ d["UIApplicationSceneManifest"] = {
 # iPad trackpad/mouse: deliver pointer clicks as UITouchTypeIndirectPointer (not fake
 # finger touches) and enable scroll/pinch recognizers (Plugins/iOS/RWGestures.mm).
 d["UIApplicationSupportsIndirectInputEvents"] = True
+d["CADisableMinimumFrameDurationOnPhone"] = True
 plistlib.dump(d, open(p, "wb"))
 print("Info.plist scene manifest + indirect input applied")
 PYEOF
 
-PBX=build/ios/Unity-iPhone.xcodeproj/project.pbxproj
-cp "$PBX" "/tmp/pbxproj.bak.$(date +%s)"
-sed -i '' 's/DEVELOPMENT_TEAM = 58DQW7D8E6;/DEVELOPMENT_TEAM = <TEAM_ID>;/g; s/PRODUCT_BUNDLE_IDENTIFIER = com.example.rwbootstrap;/PRODUCT_BUNDLE_IDENTIFIER = com.example.rimworldios.bootstrap;/g' "$PBX"
-echo "pbxproj team/bundle:"
-grep -c "<TEAM_ID>" "$PBX"
-grep "PRODUCT_BUNDLE_IDENTIFIER" "$PBX" | sort -u
+# Signing and the bundle identifier are set by BootstrapBuilder from the
+# caller's environment. Never replace them with another user's team.
+plutil -lint "$RW_BUILD_PATH/Info.plist"

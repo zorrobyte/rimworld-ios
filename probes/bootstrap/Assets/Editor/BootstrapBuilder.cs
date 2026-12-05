@@ -1,4 +1,5 @@
 using UnityEditor;
+using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -72,21 +73,36 @@ public static class BootstrapBuilder
 
     public static void BuildIOS()
     {
+        TextureImportOverrides.ApplySourceSettings();
         string scenePath = MakeEntryScene();
         string playPath = MakePlayScene();
         // A/B switch: RW_NO_SEEDS=1 builds without AotSeeds (does the legacy path need the seed file?)
-        PlayerSettings.SetScriptingDefineSymbolsForGroup(BuildTargetGroup.iOS,
-            System.Environment.GetEnvironmentVariable("RW_NO_SEEDS") == "1" ? "RW_NO_SEEDS" : "");
-        PlayerSettings.productName = "RWBootstrap";
-        PlayerSettings.applicationIdentifier = "com.example.rimworldios.bootstrap";
+        var defines = new System.Collections.Generic.List<string>();
+        if (System.Environment.GetEnvironmentVariable("RW_NO_SEEDS") == "1") defines.Add("RW_NO_SEEDS");
+        if (System.Environment.GetEnvironmentVariable("RW_AUTOTEST") == "1") defines.Add("RW_AUTOTEST");
+        PlayerSettings.SetScriptingDefineSymbolsForGroup(BuildTargetGroup.iOS, string.Join(";", defines));
+        PlayerSettings.productName = "RimWorld Mobile";
+        PlayerSettings.applicationIdentifier = System.Environment.GetEnvironmentVariable("RW_BUNDLE_ID") ?? "local.rimworld.mobile";
         PlayerSettings.bundleVersion = "1.0";
-        PlayerSettings.companyName = "Example";
+        PlayerSettings.iOS.buildNumber = "24";
+        PlayerSettings.companyName = "Personal build";
         PlayerSettings.SetScriptingBackend(BuildTargetGroup.iOS, ScriptingImplementation.IL2CPP);
         PlayerSettings.SetArchitecture(BuildTargetGroup.iOS, 1);
+        PlayerSettings.SetIl2CppCodeGeneration(NamedBuildTarget.iOS, Il2CppCodeGeneration.OptimizeSpeed);
+        PlayerSettings.SetIl2CppCompilerConfiguration(BuildTargetGroup.iOS, Il2CppCompilerConfiguration.Release);
         PlayerSettings.iOS.targetOSVersionString = "15.0";
-        PlayerSettings.iOS.sdkVersion = iOSSdkVersion.DeviceSDK;
-        PlayerSettings.iOS.appleDeveloperTeamID = "<TEAM_ID>";
+        PlayerSettings.iOS.sdkVersion = System.Environment.GetEnvironmentVariable("RW_IOS_SIMULATOR") == "1"
+            ? iOSSdkVersion.SimulatorSDK : iOSSdkVersion.DeviceSDK;
+        PlayerSettings.iOS.appleDeveloperTeamID = System.Environment.GetEnvironmentVariable("RW_TEAM_ID") ?? "";
         PlayerSettings.iOS.appleEnableAutomaticSigning = true;
+        PlayerSettings.iOS.targetDevice = iOSTargetDevice.iPhoneAndiPad;
+        PlayerSettings.defaultInterfaceOrientation = UIOrientation.AutoRotation;
+        PlayerSettings.allowedAutorotateToLandscapeLeft = true;
+        PlayerSettings.allowedAutorotateToLandscapeRight = true;
+        PlayerSettings.allowedAutorotateToPortrait = false;
+        PlayerSettings.allowedAutorotateToPortraitUpsideDown = false;
+        PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.iOS, false);
+        PlayerSettings.SetGraphicsAPIs(BuildTarget.iOS, new[] { UnityEngine.Rendering.GraphicsDeviceType.Metal });
         PlayerSettings.stripEngineCode = false;
         PlayerSettings.SetManagedStrippingLevel(BuildTargetGroup.iOS, ManagedStrippingLevel.Minimal);
         PlayerSettings.gcIncremental = true;
@@ -103,13 +119,13 @@ public static class BootstrapBuilder
         var opts = new BuildPlayerOptions
         {
             scenes = new[] { scenePath, playPath },
-            locationPathName = "build/ios",
+            locationPathName = System.Environment.GetEnvironmentVariable("RW_BUILD_PATH") ?? "build/ios",
             target = BuildTarget.iOS,
             options = BuildOptions.None
         };
         BuildReport rep = BuildPipeline.BuildPlayer(opts);
         Debug.Log("BUILD RESULT: " + rep.summary.result + " errors=" + rep.summary.totalErrors);
-        if (rep.summary.result != BuildResult.Succeeded)
-            throw new System.Exception("Build failed: " + rep.summary.result);
+        if (rep.summary.result != BuildResult.Succeeded || rep.summary.totalErrors != 0)
+            throw new System.Exception("Build failed: " + rep.summary.result + ", errors=" + rep.summary.totalErrors);
     }
 }

@@ -8,6 +8,29 @@
 
 extern UIViewController* UnityGetGLViewController();
 
+// Normalized bottom-up coordinates, matching Unity's Screen.safeArea convention.
+// Read the active view on every call; neither the main screen nor device model
+// describes the current display when iPhone Duo changes pose.
+extern "C" bool RWViewport_GetSafeArea(float* x, float* y, float* width, float* height, float* density)
+{
+    UIView* view = UnityGetGLViewController().view;
+    *density = view != nil && view.contentScaleFactor > 0 ? view.contentScaleFactor : 1.f;
+    if (view == nil || view.window == nil) return false;
+    CGRect bounds = view.bounds;
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) return false;
+    UIEdgeInsets inset = view.safeAreaInsets;
+    *x = inset.left / bounds.size.width;
+    *y = inset.bottom / bounds.size.height;
+    *width = (bounds.size.width - inset.left - inset.right) / bounds.size.width;
+    *height = (bounds.size.height - inset.top - inset.bottom) / bounds.size.height;
+    return *width > 0 && *height > 0;
+}
+
+extern "C" bool RWDevice_ThermalLimited()
+{
+    return NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious;
+}
+
 static float gScrollY = 0.f;
 static float gPinch = 1.f;
 
@@ -33,13 +56,21 @@ static float gPinch = 1.f;
 @end
 
 static RWGestureHandler* gHandler = nil;
+static __weak UIView* gGestureView;
+static UIPanGestureRecognizer* gScrollRecognizer;
+static UIPinchGestureRecognizer* gPinchRecognizer;
 
 extern "C" bool RWGestures_Install()
 {
-    if (gHandler != nil) return true;
     UIView* view = UnityGetGLViewController().view;
     if (view == nil) return false;
-    gHandler = [RWGestureHandler new];
+    if (view == gGestureView) return true;
+    [gGestureView removeGestureRecognizer:gScrollRecognizer];
+    [gGestureView removeGestureRecognizer:gPinchRecognizer];
+    gGestureView = view;
+    gScrollY = 0.f;
+    gPinch = 1.f;
+    if (gHandler == nil) gHandler = [RWGestureHandler new];
 
     // Scroll only (no touches): trackpad two-finger scroll and mouse wheel.
     UIPanGestureRecognizer* scroll = [[UIPanGestureRecognizer alloc] initWithTarget:gHandler action:@selector(onScroll:)];
@@ -48,6 +79,7 @@ extern "C" bool RWGestures_Install()
     scroll.cancelsTouchesInView = NO;
     scroll.delegate = gHandler;
     [view addGestureRecognizer:scroll];
+    gScrollRecognizer = scroll;
 
     // Trackpad pinch only; finger pinch stays with TouchInput.cs.
     UIPinchGestureRecognizer* pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:gHandler action:@selector(onPinch:)];
@@ -55,6 +87,7 @@ extern "C" bool RWGestures_Install()
     pinch.cancelsTouchesInView = NO;
     pinch.delegate = gHandler;
     [view addGestureRecognizer:pinch];
+    gPinchRecognizer = pinch;
     return true;
 }
 
@@ -91,4 +124,61 @@ extern "C" int RWKeys_CameraMask()
         return m;
     }
     return -1;
+}
+
+// Called on Unity's player thread, where the UIKit gesture recognizers run.
+extern "C" void RWHaptics_Impact(int style)
+{
+    static UIImpactFeedbackGenerator* light;
+    static UIImpactFeedbackGenerator* medium;
+    static UISelectionFeedbackGenerator* selection;
+    switch (style)
+    {
+        case 0:
+            if (light == nil) light = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+            [light impactOccurred];
+            break;
+        case 1:
+            if (medium == nil) medium = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+            [medium impactOccurred];
+            break;
+        case 2:
+            if (selection == nil) selection = [UISelectionFeedbackGenerator new];
+            [selection selectionChanged];
+            break;
+    }
+}
+
+// Rising edges: L1=1 R1=2 Y=4 X=8 B=16. -1 means no extended controller.
+extern "C" int RWPad_Poll(float* x, float* y, float* l2, float* r2)
+{
+    static __weak GCController* lastController;
+    static int previousButtons;
+    GCController* controller = GCController.current;
+    GCExtendedGamepad* pad = controller.extendedGamepad;
+    if (pad == nil)
+    {
+        previousButtons = 0;
+        lastController = nil;
+        return -1;
+    }
+    if (lastController != controller)
+    {
+        previousButtons = 0;
+        lastController = controller;
+    }
+
+    *x = pad.leftThumbstick.xAxis.value;
+    *y = pad.leftThumbstick.yAxis.value;
+    *l2 = pad.leftTrigger.value;
+    *r2 = pad.rightTrigger.value;
+    int buttons = 0;
+    if (pad.leftShoulder.pressed) buttons |= 1;
+    if (pad.rightShoulder.pressed) buttons |= 2;
+    if (pad.buttonY.pressed) buttons |= 4;
+    if (pad.buttonX.pressed) buttons |= 8;
+    if (pad.buttonB.pressed) buttons |= 16;
+    int edges = buttons & ~previousButtons;
+    previousButtons = buttons;
+    return edges;
 }
